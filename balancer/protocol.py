@@ -43,3 +43,15 @@ def send_error(client_sock, status_code, status_text, body=None):
         '\r\n'
     ).encode('utf-8') + body_bytes
     client_sock.sendall(response)
+
+def inspect_request(buffer):
+    header_end_index = buffer.find(b'\r\n\r\n')
+    if header_end_index == -1:
+        if len(buffer) > MAX_HEADER_SIZE:
+            raise HeaderTooLargeError("Request header too large")
+        return None
+
+    if header_end_index > MAX_HEADER_SIZE:
+        raise HeaderTooLargeError("Request header too large")
+    return header_end_index
+    

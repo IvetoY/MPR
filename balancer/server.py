@@ -1,24 +1,23 @@
 from concurrent.futures import ThreadPoolExecutor
 import socket
 import logging
-from algorithms import RoundRobin
+
+from algorithms import RoundRobin, LeastConnections
 from protocol import (
-    MAX_HEADER_SIZE,
     prepare_request,
     send_error,
     HeaderTooLargeError,
     BadRequestError,
-    MethodNotAllowedError
+    MethodNotAllowedError,
+    inspect_request,
 )
+from dataclasses import dataclass, field
+import time
+import selectors
 
-LOG_LEVEL = logging.INFO
+import argparse
 
-logging.basicConfig(
-    level=LOG_LEVEL,
-    format='%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s',
-)
 
-MAX_WORKERS = 10
 LISTEN_HOST = '127.0.0.1'
 LISTEN_PORT = 8080
 BACKENDS = [
@@ -28,173 +27,228 @@ BACKENDS = [
 ]
 strategy = RoundRobin(BACKENDS)
 TIMEOUT = 5.0
+CONNECT_TIMEOUT = 1.0
+MAX_RETRIES = 3
 
-def read_request(client_sock):
-    request_data = b''
-    while b'\r\n\r\n' not in request_data:
-        chunk = client_sock.recv(4096)
-        if not chunk:
-            return None
-        request_data += chunk
-        header_end_index = request_data.find(b'\r\n\r\n')
-        if header_end_index == -1:
-            if len(request_data) > MAX_HEADER_SIZE:
-                raise HeaderTooLargeError("Request header too large")
-        else:
-            if  header_end_index > MAX_HEADER_SIZE:
-                raise HeaderTooLargeError("Request header too large")
-    return request_data
+@dataclass
+class ClientState:
+    addr: tuple
+    buffer: bytes = field(default_factory=bytes)
+    deadline: float = field(default_factory=lambda: time.monotonic() + TIMEOUT)  # diffrent  timeout
+##monotonic zaradi promqna w chasa na sys
+
+def send_client_error(client_sock, status_code, message):
+    try:
+        client_sock.settimeout(0.5)
+        send_error(client_sock, status_code, message)
+    except OSError as e:
+        logging.debug("Failed to send client error: %s", e)
+
+def close_client_socket(selector, client_sock):
+    try:
+        selector.unregister(client_sock)
+    except (KeyError, ValueError):
+        pass
+
+    try:
+        client_sock.close()
+    except OSError:
+        pass
 
 
 def forward_to_backend(request_data, strategy):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend_sock:
-        backend_sock.settimeout(TIMEOUT)
-        backend_host, backend_port = strategy.get_next_backend()
-        backend_sock.connect((backend_host, backend_port))
-        backend_sock.sendall(request_data)
+    excluded = set()
+    last_error = None
 
-        chunks = []
-        while True:
-            chunk = backend_sock.recv(4096)
-            if not chunk:
-                break
-            chunks.append(chunk)
- 
-        response_data = b''.join(chunks)
-        return response_data
+    for attempt in range(1,MAX_RETRIES + 1):
+        backend = strategy.get_next_backend(exclude=excluded)
+        if backend is None:
+            break
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend_sock:
+                try:
+                    backend_sock.settimeout(CONNECT_TIMEOUT)
+                    backend_sock.connect(backend)
+                except (socket.timeout, OSError) as e:
+                    last_error = e
+                    excluded.add(backend)
+                    if attempt < MAX_RETRIES:
+                        logging.warning(
+                            'Failed to connect to backend %s (attempt %d/%d): %s.'
+                            ' Retrying...',
+                            backend,
+                            attempt,
+                            MAX_RETRIES,
+                            e,
+                        )
+                    continue
+                backend_sock.settimeout(TIMEOUT)
+                backend_sock.sendall(request_data)
 
-def handle_client(client_sock):
+                chunks = []
+                while True:
+                    chunk = backend_sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+        
+                response_data = b''.join(chunks)
+                return response_data
+        finally:
+            strategy.release_backend(backend)
+    raise ConnectionError('Failed to connect to any backend') from last_error
+
+def process_request(client_sock, prepared_request):
     try:
-        with client_sock:
-            client_sock.settimeout(TIMEOUT)
+        try:
             try:
-                try:
-                    request_data = read_request(client_sock)
-                    if not request_data:
-                        return
-                    request_data = prepare_request(request_data)
-                except HeaderTooLargeError:
-                    error_response = (
-                        b'HTTP/1.1 431 Request Header Fields Too Large\r\n'
-                        b'Content-Type: text/plain\r\n'
-                        b'Content-Length: 35\r\n'
-                        b'Connection: close\r\n'
-                        b'\r\n'
-                        b'431 Request Header Fields Too Large'
-                    )
-                    client_sock.sendall(error_response)
-                    return
-                except BadRequestError:
-                    error_response = (
-                        b'HTTP/1.1 400 Bad Request\r\n'
-                        b'Content-Type: text/plain\r\n'
-                        b'Content-Length: 15\r\n'
-                        b'Connection: close\r\n'
-                        b'\r\n'
-                        b'400 Bad Request'
-                    )
-                    client_sock.sendall(error_response)
-                    return  
-                except MethodNotAllowedError:
-                    error_response = (
-                        b'HTTP/1.1 405 Method Not Allowed\r\n'
-                        b'Content-Type: text/plain\r\n'
-                        b'Content-Length: 22\r\n'
-                        b'Connection: close\r\n'
-                        b'\r\n'
-                        b'405 Method Not Allowed'
-                    )
-                    client_sock.sendall(error_response)
-                    return
-                except socket.timeout:
-                    error_response = (
-                        b'HTTP/1.1 408 Request Timeout\r\n'
-                        b'Content-Type: text/plain\r\n'
-                        b'Content-Length: 19\r\n'
-                        b'Connection: close\r\n'
-                        b'\r\n'
-                        b'408 Request Timeout'
-                    )
-                    client_sock.sendall(error_response)
-                    return
-                
-                except OSError as e:
-                    logging.debug(f"Error reading request: {e}")
-                    return
-                try:
-                    response_data = forward_to_backend(request_data, strategy)
-                except socket.timeout:
-                    error_response = (
-                        b'HTTP/1.1 504 Gateway Timeout\r\n'
-                        b'Content-Type: text/plain\r\n'
-                        b'Content-Length: 23\r\n'
-                        b'Connection: close\r\n'
-                        b'\r\n'
-                        b'504 Gateway Timeout'
-                    )
-                    client_sock.sendall(error_response)
-                    return
-                except OSError as e:
-                    logging.debug(f"Error connecting to backend: {e}")
-                    error_response = (
-                        b'HTTP/1.1 502 Bad Gateway\r\n'
-                        b'Content-Type: text/plain\r\n'
-                        b'Content-Length: 15\r\n'
-                        b'Connection: close\r\n'
-                        b'\r\n'
-                        b'502 Bad Gateway'
-                    )
-                    client_sock.sendall(error_response)
-                    return 
-                if not response_data:
-                    error_response = (
-                        b'HTTP/1.1 502 Bad Gateway\r\n'
-                        b'Content-Type: text/plain\r\n'
-                        b'Content-Length: 15\r\n'
-                        b'Connection: close\r\n'
-                        b'\r\n'
-                        b'502 Bad Gateway'
-                    )
-                    client_sock.sendall(error_response)
-                    return
-                try:
-                    client_sock.sendall(response_data)
-                except OSError as e:
-                    logging.debug(f"Error sending response to client: {e}")
-            except Exception:
-                logging.exception("Unexpected error occurred")
-                send_error(client_sock, 500, "Internal Server Error")
-    except OSError:
-        pass  # Ignore errors when closing the client socket
+                response_data = forward_to_backend(prepared_request, strategy)
+            except socket.timeout:
+                send_client_error(client_sock, 504, "Gateway Timeout")
+                return
+            except OSError as e:
+                logging.debug("Failed to process request: %s", e)
+                send_client_error(client_sock, 502, "Bad Gateway")
+                return
+            if not response_data:
+                send_client_error(client_sock, 502, "Bad Gateway")
+                return
 
-def send_error(client_sock, status_code, status_text, body=None):
-    
-    if body is None:
-        body =f'{status_code} {status_text}'
-    body_bytes = body.encode('utf-8')
-    response = (
-        f'HTTP/1.1 {status_code} {status_text}\r\n'
-        'Content-Type: text/plain\r\n'
-        f'Content-Length: {len(body_bytes)}\r\n'
-        'Connection: close\r\n'
-        '\r\n'
-    ).encode('utf-8') + body_bytes
-    client_sock.sendall(response)
+            try:
+                client_sock.sendall(response_data)
+            except OSError as e:
+                logging.debug("Failed to send response to client: %s", e)
+                return
+        except Exception as e:
+            logging.exception("Unexpected error: %s", e)
+            try:
+                send_client_error(client_sock, 500, "Internal Server Error")
+            except OSError:
+                pass
+    finally:
+        try:
+            client_sock.close()
+        except OSError:
+            pass
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Load balancer server")
+    parser.add_argument("--workers", type=int, default=10, help="Number of worker threads")
+    parser.add_argument("--log-level", type=int, default=logging.INFO, choices=[logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR], help="Logging level")
+    parser.add_argument('--algorithm',type=str,default='rr',choices=['rr', 'lc'],help='Load balancing algorithm: rr (RoundRobin) or lc (LeastConnections) (default: rr)',)
+    return parser.parse_args()
+
+
 
 if __name__ == '__main__':
+    args = parse_args()
+    if args.algorithm == 'rr':
+        strategy = RoundRobin(BACKENDS)
+    elif args.algorithm == 'lc':
+        strategy = LeastConnections(BACKENDS)
+    else:
+        raise ValueError(f"Unknown algorithm: {args.algorithm}")
+    
+    logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=args.log_level)
+    
+    selector = selectors.DefaultSelector()
+    executor = ThreadPoolExecutor(max_workers=args.workers, thread_name_prefix="worker")
+
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_sock.bind((LISTEN_HOST, LISTEN_PORT))
     server_sock.listen()
+    server_sock.setblocking(False)
+
+    selector.register(server_sock, selectors.EVENT_READ, data = 'Accept')
 
     try:
-        print(f'Balancer listening on {LISTEN_HOST}:{LISTEN_PORT}...')
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            while True:
-                client_sock, addr = server_sock.accept()
-                executor.submit(handle_client, client_sock)
-        
+        logging.info(
+        'Reactor balancer listening on %s:%s (workers=%d)...',
+        LISTEN_HOST,
+        LISTEN_PORT,
+        args.workers,
+    )
+        while True:
+            events = selector.select(timeout=1)
+            for key, mask in events:
+                if key.data == 'Accept':
+                    try:
+                        client_sock, addr = server_sock.accept()
+                    except BlockingIOError:
+                        continue
+                    except OSError as e:
+                        logging.debug(f'Error accepting connection {e}')
+                        continue
+                    client_sock.setblocking(False)
+                    state = ClientState(addr=addr)
+                    selector.register(client_sock, selectors.EVENT_READ, data = state)
+                    logging.debug(f'Accepted connection from {addr}')
+
+                else:
+                        state = key.data
+                        client_sock = key.fileobj
+                        try:
+                            try:
+                                chunk = client_sock.recv(4096)
+                            except BlockingIOError:
+                                continue
+                            except OSError as e:
+                                logging.debug(f'Error receiving data from {state.addr}: {e}')
+                                close_client_socket(selector, client_sock)
+                                continue
+
+                            if not chunk:
+                                logging.debug(f'Connection closed by {state.addr}')
+                                close_client_socket(selector, client_sock)
+                                continue
+
+                            state.buffer += chunk
+                            
+                            try:
+                                header_end = inspect_request(bytes(state.buffer))
+                                if header_end is None:
+                                    continue
+                                prepared = prepare_request(bytes(state.buffer))
+                                logging.debug(f'Forwarding request from {state.addr} to backend...')
+                                try:
+                                    selector.unregister(client_sock)
+                                except (KeyError, ValueError):
+                                    pass    
+                                client_sock.settimeout(TIMEOUT)
+                                executor.submit(process_request, client_sock, prepared)
+
+                                
+                            except HeaderTooLargeError as e:
+                                logging.debug(f'Request header Fields too large from {state.addr}: {e}')
+                                send_client_error(client_sock, 431, "Request Header Too Large")
+                                close_client_socket(selector, client_sock)
+                            except BadRequestError as e:
+                                logging.debug(f'Bad request from {state.addr}: {e}')
+                                send_client_error(client_sock, 400, "Bad Request")
+                                close_client_socket(selector, client_sock)
+                            except MethodNotAllowedError as e:
+                                logging.debug(f'Method not allowed from {state.addr}: {e}')
+                                send_client_error(client_sock, 405, "Method Not Allowed")
+                                close_client_socket(selector, client_sock)
+                        except Exception:
+                            logging.exception(f'Unexpected error handling client ')
+                            close_client_socket(selector,client_sock)
+                    
+            now = time.monotonic()
+            for key in list(selector.get_map().values()):
+                if key.data == 'Accept':
+                    continue
+                state = key.data
+                if now >= state.deadline:
+                    logging.debug(f'Connection timed out for {state.addr}')
+                    send_client_error(key.fileobj, 408, "Request Timeout")
+                    close_client_socket(selector, key.fileobj)
+
     except KeyboardInterrupt:
-        print('\nShutting down server...')
+        logging.info('\nShutting down server...')
     finally:
-        server_sock.close()
+        for key in list(selector.get_map().values()):
+            close_client_socket(selector, key.fileobj)
+        selector.close()
+        executor.shutdown(wait=True)
