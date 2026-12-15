@@ -2,10 +2,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer ##otvarq nov
 import sys
 import time
 
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
 
 class MakeHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        time.sleep(self.delay)  # Delay before responding
+        time.sleep(self.delay)  # забавяне преди отг
         
         response = f"Response from backend to port {self.port}"
         self.send_response(200)
@@ -27,11 +29,11 @@ if __name__ == "__main__":
     except (ValueError, IndexError):
         print("Usage: python script.py <port> [<delay>]")
         sys.exit(1)
-
+    # Задаваме забавянето и порта като атрибути на обработващия клас
     MakeHandler.delay = delay
     MakeHandler.port = port
 
-    server = ThreadingHTTPServer(('127.0.0.1', port), MakeHandler)
+    server = FastThreadingHTTPServer(('127.0.0.1', port), MakeHandler)
     print(f"Server running on port {port}...")
     try:
         server.serve_forever()

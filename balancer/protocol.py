@@ -1,4 +1,4 @@
-MAX_HEADER_SIZE = 8192  # Maximum size of the request header in bytes
+MAX_HEADER_SIZE = 8192  # v bitove
 
 class HeaderTooLargeError(Exception):
   pass

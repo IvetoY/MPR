@@ -27,6 +27,7 @@ BACKENDS = [
 ]
 strategy = RoundRobin(BACKENDS)
 TIMEOUT = 5.0
+MAX_CONNECTIONS = 400
 CONNECT_TIMEOUT = 1.0
 MAX_RETRIES = 3
 
@@ -62,7 +63,7 @@ def forward_to_backend(request_data, strategy):
 
     for attempt in range(1,MAX_RETRIES + 1):
         backend = strategy.get_next_backend(exclude=excluded)
-        if backend is None:
+        if backend is None:  # ¬бекенд ==>прекъсваме опитите
             break
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend_sock:
@@ -72,7 +73,7 @@ def forward_to_backend(request_data, strategy):
                 except (socket.timeout, OSError) as e:
                     last_error = e
                     excluded.add(backend)
-                    if attempt < MAX_RETRIES:
+                    if attempt < MAX_RETRIES:  # Ima maks opiti, sled tova ne pyska
                         logging.warning(
                             'Failed to connect to backend %s (attempt %d/%d): %s.'
                             ' Retrying...',
@@ -88,7 +89,7 @@ def forward_to_backend(request_data, strategy):
                 chunks = []
                 while True:
                     chunk = backend_sock.recv(4096)
-                    if not chunk:
+                    if not chunk:  # ¬danni ot backend ==> spira cheteneto
                         break
                     chunks.append(chunk)
         
@@ -157,7 +158,7 @@ if __name__ == '__main__':
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_sock.bind((LISTEN_HOST, LISTEN_PORT))
-    server_sock.listen()
+    server_sock.listen(128)
     server_sock.setblocking(False)
 
     selector.register(server_sock, selectors.EVENT_READ, data = 'Accept')
@@ -172,18 +173,31 @@ if __name__ == '__main__':
         while True:
             events = selector.select(timeout=1)
             for key, mask in events:
-                if key.data == 'Accept':
-                    try:
-                        client_sock, addr = server_sock.accept()
-                    except BlockingIOError:
-                        continue
-                    except OSError as e:
-                        logging.debug(f'Error accepting connection {e}')
-                        continue
-                    client_sock.setblocking(False)
-                    state = ClientState(addr=addr)
-                    selector.register(client_sock, selectors.EVENT_READ, data = state)
-                    logging.debug(f'Accepted connection from {addr}')
+                if key.data == 'Accept':  # Има нова връзка
+                    while True:
+                        try:
+                            client_sock, addr = server_sock.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError as e:
+                            logging.debug(f'Error accepting connection {e}')
+                            break
+                        if len(selector.get_map()) - 1 >= MAX_CONNECTIONS:
+                            logging.warning(
+                                'Max connections (%d) reached; rejecting %s with 503',
+                                MAX_CONNECTIONS,
+                                addr,
+                            )
+                            send_client_error(client_sock, 503, 'Service Unavailable')
+                            try:
+                                client_sock.close()
+                            except OSError:
+                                pass
+                            continue
+                        client_sock.setblocking(False)
+                        state = ClientState(addr=addr)
+                        selector.register(client_sock, selectors.EVENT_READ, data = state)
+                        logging.debug(f'Accepted connection from {addr}')
 
                 else:
                         state = key.data
@@ -215,7 +229,7 @@ if __name__ == '__main__':
                                     selector.unregister(client_sock)
                                 except (KeyError, ValueError):
                                     pass    
-                                client_sock.settimeout(TIMEOUT)
+                                client_sock.settimeout(TIMEOUT*2)
                                 executor.submit(process_request, client_sock, prepared)
 
                                 
@@ -236,6 +250,7 @@ if __name__ == '__main__':
                             close_client_socket(selector,client_sock)
                     
             now = time.monotonic()
+            # Проверка за изтекли връзки!!!!
             for key in list(selector.get_map().values()):
                 if key.data == 'Accept':
                     continue
@@ -250,5 +265,9 @@ if __name__ == '__main__':
     finally:
         for key in list(selector.get_map().values()):
             close_client_socket(selector, key.fileobj)
+        if hasattr(strategy, 'active_connections'):
+          logging.info(
+              'Final active connections: %s', dict(strategy.active_connections)
+          )
         selector.close()
         executor.shutdown(wait=True)

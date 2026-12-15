@@ -11,7 +11,7 @@ PORT_PATTERN = re.compile(r'\b(900\d)\b')
 
 
 def send_single_request(url, timeout=30.0):
-    start = time.perf_counter()
+    start = time.perf_counter()  #Започваме измерване на времето за заявката
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             status = resp.status
@@ -31,7 +31,7 @@ def send_single_request(url, timeout=30.0):
 def run_benchmark(url='http://127.0.0.1:8080/', requests=200, concurrency=32, timeout=30.0):
     status_counts = Counter()
     backend_counts = Counter()
-    latencies = []  # Store individual request latencies
+    latencies = []  #Съхраняваме латентността(latency) на отделните заявки
 
     start = time.perf_counter()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -43,13 +43,13 @@ def run_benchmark(url='http://127.0.0.1:8080/', requests=200, concurrency=32, ti
             if backend_port is not None:
                 backend_counts[backend_port] += 1
 
-    elapsed = time.perf_counter() - start
-    rps = requests / elapsed if elapsed > 0 else 0.0
+    elapsed = time.perf_counter() - start  #Общо време за изпълнение на всички заявки
+    rps = requests / elapsed if elapsed > 0 else 0.0  #requests per second
 
     latencies.sort()
     avg_latency_ms = sum(latencies) / len(latencies) * 1000 if latencies else 0.0
-    p95_idx = max(0, int(len(latencies) * 0.95) - 1)
-    p95_latency_ms = latencies[p95_idx] * 1000 if latencies else 0.0
+    p95_idx = max(0, int(len(latencies) * 0.95) - 1)  #Индекс на 95-тия перцентил
+    p95_latency_ms = latencies[p95_idx] * 1000 if latencies else 0.0  #95-тият перцентил на латентността в ms
 
     return {
         'requests': requests,

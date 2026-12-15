@@ -15,7 +15,7 @@ class RoundRobin:
             for offset in range(n):
                 idx = (self.index + offset) % n
                 candidate = self.backends[idx]
-                if candidate in exclude_set:
+                if candidate not in exclude_set:
                     self.index = (idx + 1) % n
                     return candidate
         return None
